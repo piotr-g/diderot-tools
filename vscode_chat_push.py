@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""Push VS Code Copilot Chat sessions to a Diderot server as ATIF.
+
+Reads VS Code's chat session files (workspaceStorage/*/chatSessions/*.json and
+*.jsonl, plus globalStorage/emptyWindowChatSessions), converts each session to
+an ATIF v1.8 trajectory, and PUTs it to
+/v1/ingest/agent-sessions/{session_id} with Diderot-Session-Format: atif-json,
+following Diderot's push protocol (If-None-Match: * to create, If-Match to
+replace).
+
+Copilot CLI sessions (~/.copilot/session-state), including VS Code's
+"agent host" chats stored there, are not handled here: Diderot's own
+`diderot sessions` client ships them (harness copilot-cli, v1.2.0+).
+
+Nothing is redacted. Whatever a chat contains, secrets included, is sent.
+
+Standard library only. Python 3.9+.
+"""
+
+import argparse
+import glob
+import gzip
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+ID_NAMESPACE = uuid.UUID("5d3c1f0e-6b1a-4f5e-9a51-2a7c7c0d1e11")
+EMPTY = (None, "", [], {})
+
+
+# ---------------------------------------------------------------- discovery
+
+def default_roots():
+    """VS Code user-data dirs that may hold chat sessions on this machine."""
+    home = os.path.expanduser("~")
+    flavours = ["Code", "Code - Insiders", "VSCodium"]
+    roots = []
+    for f in flavours:
+        roots.append(os.path.join(home, ".config", f, "User"))
+        roots.append(os.path.join(home, "Library", "Application Support", f, "User"))
+        if os.environ.get("APPDATA"):
+            roots.append(os.path.join(os.environ["APPDATA"], f, "User"))
+        # WSL: the Windows side's VS Code, where the chat UI keeps its sessions.
+        roots.extend(glob.glob(os.path.join("/mnt/c/Users/*/AppData/Roaming", f, "User")))
+    return [r for r in dict.fromkeys(roots) if os.path.isdir(r)]
+
+
+def session_files(roots):
+    files = []
+    for root in roots:
+        for pattern in ("workspaceStorage/*/chatSessions/*.json",
+                        "workspaceStorage/*/chatSessions/*.jsonl",
+                        "globalStorage/emptyWindowChatSessions/*.json",
+                        "globalStorage/emptyWindowChatSessions/*.jsonl"):
+            files.extend(glob.glob(os.path.join(root, pattern)))
+    return sorted(files)
+
+
+def workspace_folder(path):
+    """The folder/workspace URI of the window a session belongs to, if known."""
+    ws = os.path.join(os.path.dirname(os.path.dirname(path)), "workspace.json")
+    try:
+        with open(ws, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data.get("folder") or data.get("workspace")
+    except (OSError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------- loading
+
+def load_session(path):
+    """Return the session object, replaying the .jsonl mutation log if needed.
+
+    The .jsonl form is an append-only log: kind 0 is a full snapshot, kind 1
+    sets the value at key path k (no v deletes it), kind 2 appends v to the
+    array at k, after truncating it to index i when i is given.
+    """
+    with open(path, encoding="utf-8") as fh:
+        if path.endswith(".json"):
+            return json.load(fh)
+        doc = None
+        for line in fh:
+            if not line.strip():
+                continue
+            op = json.loads(line)
+            kind, keys = op.get("kind"), op.get("k") or []
+            if kind == 0:
+                doc = op.get("v")
+                continue
+            if doc is None:
+                continue  # an unsent draft: no snapshot yet
+            parent = doc
+            for key in keys[:-1]:
+                parent = parent[key]
+            if kind == 1:
+                if "v" in op:
+                    parent[keys[-1]] = op["v"]
+                elif isinstance(parent, dict):
+                    parent.pop(keys[-1], None)
+            elif kind == 2:
+                arr = parent[keys[-1]] if keys else doc
+                if "i" in op:
+                    del arr[op["i"]:]
+                arr.extend(op.get("v") or [])
+        return doc
+
+
+# ---------------------------------------------------------------- conversion
+
+def iso(ms):
+    if not isinstance(ms, (int, float)) or ms <= 0:
+        return None
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def collect_text(node, out):
+    """Flatten a tool result: plain strings, or a prompt-tsx node tree."""
+    if isinstance(node, str):
+        out.append(node)
+    elif isinstance(node, list):
+        for item in node:
+            collect_text(item, out)
+    elif isinstance(node, dict):
+        if isinstance(node.get("text"), str):
+            out.append(node["text"])
+        for key in ("value", "node", "children"):
+            if key in node:
+                collect_text(node[key], out)
+
+
+def tool_result_text(result):
+    out = []
+    for item in (result or {}).get("content") or []:
+        collect_text(item.get("value") if isinstance(item, dict) else item, out)
+    return "".join(out)
+
+
+def text_of(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "".join(v for v in value if isinstance(v, str))
+    return ""
+
+
+def parse_args(raw):
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else {}
+    except ValueError:
+        parsed = None
+    return parsed if isinstance(parsed, dict) else {"input": raw}
+
+
+def response_fallback(parts):
+    """Agent text and reasoning from the rendered response, for requests
+    without toolCallRounds (cancelled, or older non-agent requests)."""
+    text, reasoning = [], []
+    for part in parts or []:
+        kind = part.get("kind")
+        if kind is None:
+            value = part.get("value")
+            text.append(value if isinstance(value, str) else "")
+        elif kind == "markdownContent":
+            text.append(text_of((part.get("content") or {}).get("value")))
+        elif kind == "thinking":
+            reasoning.append(text_of(part.get("value")))
+        elif kind == "toolInvocationSerialized":
+            msg = part.get("pastTenseMessage") or part.get("invocationMessage") or {}
+            msg = msg.get("value") if isinstance(msg, dict) else msg
+            if isinstance(msg, str) and msg:
+                text.append(f"\n[tool] {msg}\n")
+    return "".join(text).strip(), "".join(reasoning).strip()
+
+
+def session_uuid(raw_id, path):
+    raw_id = (raw_id or "").lower()
+    if UUID_RE.match(raw_id):
+        return raw_id
+    return str(uuid.uuid5(ID_NAMESPACE, raw_id or path))
+
+
+def unique(value, used):
+    while value in used:
+        value += "'"
+    used.add(value)
+    return value
+
+
+def to_atif(session, path):
+    steps, used_ids, used_calls = [], set(), set()
+    agent_version, model = "unknown", None
+
+    def add(step, stable_id):
+        step = {k: v for k, v in step.items() if v not in EMPTY}
+        step.setdefault("message", "")
+        step["step_id"] = len(steps) + 1
+        step["extra"] = {"stable_step_id": unique(stable_id, used_ids)}
+        steps.append(step)
+
+    for n, req in enumerate(session.get("requests") or []):
+        req_id = req.get("requestId") or f"request-{n}"
+        agent_version = (req.get("agent") or {}).get("extensionVersion") or agent_version
+        step_model = (req.get("modelId") or "").removeprefix("copilot/") or None
+        model = step_model or model
+        add({"source": "user", "message": (req.get("message") or {}).get("text"),
+             "timestamp": iso(req.get("timestamp"))}, req_id)
+
+        meta = (req.get("result") or {}).get("metadata") or {}
+        rounds = meta.get("toolCallRounds") or []
+        results = meta.get("toolCallResults") or {}
+        if not rounds:
+            text, reasoning = response_fallback(req.get("response"))
+            if text or reasoning:
+                add({"source": "agent", "message": text, "reasoning_content": reasoning,
+                     "model_name": step_model}, f"{req_id}:response")
+            continue
+        for r, rnd in enumerate(rounds):
+            calls, obs = [], []
+            for call in rnd.get("toolCalls") or []:
+                call_id = unique(call.get("id") or f"{req_id}:{r}:{len(calls)}", used_calls)
+                calls.append({"tool_call_id": call_id,
+                              "function_name": call.get("name") or "unknown",
+                              "arguments": parse_args(call.get("arguments"))})
+                if call.get("id") in results:
+                    obs.append({"source_call_id": call_id,
+                                "content": tool_result_text(results[call["id"]])})
+            add({"source": "agent", "message": text_of(rnd.get("response")),
+                 "reasoning_content": text_of((rnd.get("thinking") or {}).get("text")),
+                 "model_name": step_model, "tool_calls": calls,
+                 "observation": {"results": obs} if obs else None,
+                 "timestamp": iso(rnd.get("timestamp"))},
+                f"{req_id}:round:{rnd.get('id') or r}")
+
+    if not steps:
+        return None
+    if not any(s.get("timestamp") for s in steps):
+        first = iso(session.get("creationDate"))
+        if not first:
+            return None
+        steps[0]["timestamp"] = first
+    extra = {"title": session.get("customTitle"), "workspace": workspace_folder(path),
+             "source_file": path}
+    return {
+        "schema_version": "ATIF-v1.8",
+        "session_id": session_uuid(session.get("sessionId"), path),
+        "agent": {k: v for k, v in {"name": "vscode-copilot-chat", "version": agent_version,
+                                    "model_name": model}.items() if v},
+        "steps": steps,
+        "extra": {k: v for k, v in extra.items() if v},
+    }
+
+
+# ---------------------------------------------------------------- pushing
+
+class PushError(Exception):
+    pass
+
+
+def put(server, token, sid, body, precondition):
+    """One PUT. Returns (status, revision, etag, error body)."""
+    req = urllib.request.Request(
+        f"{server.rstrip('/')}/v1/ingest/agent-sessions/{sid}",
+        data=gzip.compress(body), method="PUT",
+        headers={"Authorization": f"Bearer {token}",
+                 "Diderot-Session-Format": "atif-json",
+                 "Content-Type": "application/json",
+                 "Content-Encoding": "gzip", **precondition})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            revision = json.loads(resp.read() or b"{}").get("revision")
+            return resp.status, revision, None, b""
+    except urllib.error.HTTPError as err:
+        return err.code, None, (err.headers.get("ETag") or "").strip('"'), err.read()[:300]
+
+
+def push(server, token, sid, body, known_revision):
+    precondition = ({"If-Match": f'"{known_revision}"'} if known_revision
+                    else {"If-None-Match": "*"})
+    for _ in range(5):
+        status, revision, etag, detail = put(server, token, sid, body, precondition)
+        if status in (200, 201):
+            return revision
+        if status == 412 and etag:
+            # The server holds a revision we do not know: replace it.
+            precondition = {"If-Match": f'"{etag}"'}
+            continue
+        if status in (429, 503):
+            time.sleep(5)
+            continue
+        raise PushError(f"HTTP {status}: {detail.decode('utf-8', 'replace')}")
+    raise PushError("gave up after retries")
+
+
+# ---------------------------------------------------------------- main
+
+def state_path():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(base, "diderot-vscode", "state.json")
+
+
+def run_once(args, state):
+    files = session_files(args.path or default_roots())
+    sent = unreadable = failed = 0
+    now = time.time()
+    for path in files:
+        if any(ex in path or ex in (workspace_folder(path) or "") for ex in args.exclude):
+            continue
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        entry = state.get(path) or {}
+        if entry.get("mtime") == st.st_mtime and entry.get("size") == st.st_size:
+            continue
+        if not args.all and now - st.st_mtime < args.idle:
+            continue  # still being written; wait for a pause
+        seen = {"mtime": st.st_mtime, "size": st.st_size}
+        try:
+            atif = to_atif(load_session(path) or {}, path)
+        except Exception as err:  # noqa: BLE001 - one bad file must not stop the rest
+            print(f"skip {path}: {err}", file=sys.stderr)
+            unreadable += 1
+            continue
+        if atif is None:
+            state[path] = seen
+            continue
+        body = json.dumps(atif, ensure_ascii=False).encode("utf-8")
+        digest = hashlib.sha256(body).hexdigest()
+        sid = atif["session_id"]
+        if entry.get("sha256") == digest:
+            state[path] = entry | seen
+            continue
+        if args.dry_run:
+            os.makedirs(args.dry_run, exist_ok=True)
+            with open(os.path.join(args.dry_run, f"{sid}.json"), "wb") as fh:
+                fh.write(body)
+            sent += 1
+            continue
+        try:
+            revision = push(args.server, args.token, sid, body, entry.get("revision"))
+        except (PushError, OSError) as err:
+            print(f"fail {sid} ({path}): {err}", file=sys.stderr)
+            failed += 1
+            continue
+        state[path] = seen | {"sha256": digest, "revision": revision, "session_id": sid}
+        sent += 1
+        print(f"sent {sid} {len(atif['steps'])} steps  {atif['extra'].get('title', '')}", flush=True)
+    return len(files), sent, unreadable, failed
+
+
+def save_state(path, state):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    os.replace(tmp, path)
+
+
+def main():
+    p = argparse.ArgumentParser(description="Push VS Code Copilot Chat sessions to Diderot as ATIF.")
+    p.add_argument("--server", default=os.environ.get("DIDEROT_URL"),
+                   help="Diderot base URL (env DIDEROT_URL), e.g. http://192.168.0.248:9091")
+    p.add_argument("--path", action="append",
+                   help="VS Code User dir to scan (repeatable). Default: auto-detect")
+    p.add_argument("--exclude", action="append", default=[],
+                   help="skip sessions whose file path or workspace contains this text (repeatable)")
+    p.add_argument("--idle", type=int, default=300,
+                   help="seconds a file must be unchanged before it is sent (default 300)")
+    p.add_argument("--all", action="store_true", help="send sessions still in progress too")
+    p.add_argument("--watch", type=int, metavar="SECONDS", help="keep running, scanning every SECONDS")
+    p.add_argument("--dry-run", metavar="DIR", help="write ATIF files to DIR instead of pushing")
+    p.add_argument("--state", default=state_path(), help="state file (default %(default)s)")
+    args = p.parse_args()
+    args.token = os.environ.get("DIDEROT_TOKEN")
+    if not args.dry_run and not (args.server and args.token):
+        p.error("set --server (or DIDEROT_URL) and the DIDEROT_TOKEN environment variable")
+
+    state = {}
+    if not args.dry_run and os.path.exists(args.state):
+        with open(args.state, encoding="utf-8") as fh:
+            state = json.load(fh)
+
+    while True:
+        total, sent, unreadable, failed = run_once(args, state)
+        if not args.dry_run:
+            save_state(args.state, state)
+        print(f"{total} files, {sent} sent, {unreadable} unreadable, {failed} failed",
+              file=sys.stderr, flush=True)
+        if not args.watch:
+            return 1 if failed else 0
+        time.sleep(args.watch)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

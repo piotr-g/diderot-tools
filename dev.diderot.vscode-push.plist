@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template. Placeholders:
+    __HOME__    your home folder, e.g. /Users/you
+    __PYTHON__  absolute path to python3 (3.9+), e.g. /usr/bin/python3
+  launchd does not expand ~ or $HOME in these paths. Install with:
+    sed -e "s|__HOME__|$HOME|g" -e "s|__PYTHON__|$(command -v python3)|g" \
+      dev.diderot.vscode-push.plist > ~/Library/LaunchAgents/dev.diderot.vscode-push.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.diderot.vscode-push</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>set -a; . "__HOME__/.config/diderot/vscode-push.env"; exec "__PYTHON__" "__HOME__/diderot-tools/vscode_chat_push.py" --watch 60</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>StandardOutPath</key><string>__HOME__/Library/Logs/diderot-vscode-push.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/Library/Logs/diderot-vscode-push.log</string>
+</dict>
+</plist>

@@ -1,0 +1,8 @@
+[Unit]
+Description=Push VS Code Copilot chats to Diderot
+[Service]
+EnvironmentFile=%h/.config/diderot/vscode-push.env
+ExecStart=/usr/bin/python3 %h/diderot-tools/vscode_chat_push.py --watch 60
+Restart=on-failure
+[Install]
+WantedBy=default.target
