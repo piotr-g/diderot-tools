@@ -41,16 +41,38 @@ ID_NAMESPACE = uuid.UUID("5d3c1f0e-6b1a-4f5e-9a51-2a7c7c0d1e11")
 EMPTY = (None, "", [], {})
 
 SECRET_PATTERNS = (
+    # PEM private keys
     (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
      "[REDACTED_PRIVATE_KEY]"),
-    (re.compile(r"(Authorization\s*:\s*Bearer\s+)[A-Za-z0-9._~+/=-]{20,}", re.IGNORECASE),
+    # HTTP Authorization / API key headers
+    (re.compile(r"(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)[A-Za-z0-9._~+/=-]{20,}", re.IGNORECASE),
      r"\1[REDACTED]"),
+    (re.compile(r"((?:x-api-key|api-key|x-auth-token)\s*:\s*)[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE),
+     r"\1[REDACTED]"),
+    # URLs with embedded credentials (postgres, redis, http, etc.)
+    (re.compile(r"((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?|https?)://[^/\s:@]+:)[^@\s/]+(@)", re.IGNORECASE),
+     r"\1[REDACTED]\2"),
+    # Azure / DB connection string secrets
+    (re.compile(r"((?:AccountKey|SharedAccessKey)\s*=\s*)[^;\s\"']{16,}", re.IGNORECASE),
+     r"\1[REDACTED]"),
+    # JWTs
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED_JWT]"),
+    # Provider tokens
     (re.compile(r"\bsk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b"), "[REDACTED]"),
     (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b"), "[REDACTED]"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{30,}\b"), "[REDACTED]"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b"), "[REDACTED]"),
     (re.compile(r"\bxapp-[A-Za-z0-9-]{20,}\b"), "[REDACTED]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
+    (re.compile(r"\bglsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}\b"), "[REDACTED]"),
+    (re.compile(r"\bglc_[A-Za-z0-9+/=]{32,}\b"), "[REDACTED]"),
+    (re.compile(r"\b[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_-]{60,}\b"), "[REDACTED]"),
+    (re.compile(r"\bATATT3xFfGF0[A-Za-z0-9_-]{40,}\b"), "[REDACTED]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "[REDACTED]"),
+    (re.compile(r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{20,}\b"), "[REDACTED]"),
+    (re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"), "[REDACTED]"),
+    (re.compile(r"\bpypi-[A-Za-z0-9_-]{40,}\b"), "[REDACTED]"),
+    (re.compile(r"\bhf_[A-Za-z0-9]{30,}\b"), "[REDACTED]"),
 )
 
 
@@ -279,19 +301,38 @@ def to_atif(session, path):
     }
 
 
-def redact_text(text):
-    for pattern, repl in SECRET_PATTERNS:
+def load_redact_patterns(redact_file):
+    patterns = list(SECRET_PATTERNS)
+    if not redact_file:
+        return patterns
+    path = os.path.expanduser(redact_file)
+    if not os.path.isfile(path):
+        raise ValueError(f"redact patterns file not found: {path}")
+    with open(path, encoding="utf-8") as fh:
+        for lineno, raw in enumerate(fh, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                patterns.append((re.compile(line), "[REDACTED]"))
+            except re.error as err:
+                raise ValueError(f"{path}:{lineno}: invalid regex {line!r}: {err}") from err
+    return patterns
+
+
+def redact_text(text, patterns=SECRET_PATTERNS):
+    for pattern, repl in patterns:
         text = pattern.sub(repl, text)
     return text
 
 
-def redact_value(val):
+def redact_value(val, patterns=SECRET_PATTERNS):
     if isinstance(val, str):
-        return redact_text(val)
+        return redact_text(val, patterns)
     if isinstance(val, list):
-        return [redact_value(v) for v in val]
+        return [redact_value(v, patterns) for v in val]
     if isinstance(val, dict):
-        return {k: redact_value(v) for k, v in val.items()}
+        return {k: redact_value(v, patterns) for k, v in val.items()}
     return val
 
 
@@ -372,7 +413,7 @@ def state_path():
     return os.path.join(base, "diderot-vscode", "state.json")
 
 
-def run_once(args, state, ssl_context=None):
+def run_once(args, state, ssl_context=None, redact_patterns=SECRET_PATTERNS):
     files = session_files(args.path or default_roots())
     sent = unreadable = failed = 0
     now = time.time()
@@ -400,7 +441,7 @@ def run_once(args, state, ssl_context=None):
             state[path] = seen
             continue
         if not args.no_redact:
-            atif["steps"] = redact_value(atif["steps"])
+            atif["steps"] = redact_value(atif["steps"], redact_patterns)
         body = json.dumps(atif, ensure_ascii=False).encode("utf-8")
         digest = hashlib.sha256(body).hexdigest()
         sid = atif["session_id"]
@@ -453,6 +494,8 @@ def main():
     p.add_argument("--no-redact", action="store_true",
                    default=os.environ.get("DIDEROT_REDACT", "").strip().lower() in ("0", "false", "no"),
                    help="disable best-effort secret redaction before upload (env DIDEROT_REDACT=0)")
+    p.add_argument("--redact-file", default=os.environ.get("DIDEROT_REDACT_FILE"),
+                   help="file with extra regexes to redact, one per line (env DIDEROT_REDACT_FILE)")
     p.add_argument("--idle", type=int, default=300,
                    help="seconds a file must be unchanged before it is sent (default 300)")
     p.add_argument("--all", action="store_true", help="send sessions still in progress too")
@@ -464,6 +507,10 @@ def main():
     args.exclude = list(dict.fromkeys(args.exclude + env_excludes))
     args.token = os.environ.get("DIDEROT_TOKEN")
     ssl_context = None
+    try:
+        redact_patterns = () if args.no_redact else load_redact_patterns(args.redact_file)
+    except ValueError as err:
+        p.error(str(err))
     if not args.dry_run:
         if not (args.server and args.token):
             p.error("set --server (or DIDEROT_URL) and the DIDEROT_TOKEN environment variable")
@@ -479,7 +526,7 @@ def main():
             state = json.load(fh)
 
     while True:
-        total, sent, unreadable, failed = run_once(args, state, ssl_context)
+        total, sent, unreadable, failed = run_once(args, state, ssl_context, redact_patterns)
         if not args.dry_run:
             save_state(args.state, state)
         print(f"{total} files, {sent} sent, {unreadable} unreadable, {failed} failed",

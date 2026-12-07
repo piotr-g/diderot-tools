@@ -182,6 +182,7 @@ python3 ~/diderot-tools/vscode_chat_push.py --exclude private-repo         # ski
 | `--path DIR` | auto-detect | VS Code `User` folder to scan; repeatable |
 | `--exclude TEXT` | `$DIDEROT_EXCLUDE` | Skip chats whose file path or workspace contains `TEXT`; repeatable (env: comma-separated) |
 | `--no-redact` | `$DIDEROT_REDACT=0` | Disable default best-effort secret redaction before upload |
+| `--redact-file FILE` | `$DIDEROT_REDACT_FILE` | File with extra regexes to redact (one per line, `#` comments) |
 | `--idle SECONDS` | `300` | Only send files unchanged for this long |
 | `--all` | off | Also send chats still being written |
 | `--watch SECONDS` | off | Run forever, scanning every `SECONDS` |
@@ -190,6 +191,28 @@ python3 ~/diderot-tools/vscode_chat_push.py --exclude private-repo         # ski
 
 The token is read only from `DIDEROT_TOKEN`, never from a flag. Without `--watch`, the exit code is
 `1` if any push failed.
+
+## Secret redaction
+
+Redaction runs on `atif["steps"]` before upload (original VS Code files are never modified).
+Built-in patterns scrub:
+
+- PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----`)
+- `Authorization: Bearer|Basic|Token ...` and `x-api-key` / `api-key` / `x-auth-token` headers
+- Credentials embedded in URLs (`postgres://`, `mysql://`, `mongodb://`, `redis://`, `amqp://`, `http(s)://`)
+- Azure connection string secrets (`AccountKey=...`, `SharedAccessKey=...`)
+- JWTs (`eyJ...`)
+- Provider tokens: OpenAI/Anthropic (`sk-...`), GitHub (`ghp_`/`gho_`/`github_pat_`), Slack (`xox*`/`xapp-`), AWS (`AKIA...`), Grafana (`glsa_`/`glc_`), Terraform Cloud (`*.atlasv1.*`), Atlassian (`ATATT3xFfGF0...`), GCP (`AIza...`), Stripe (`sk_live_`/`rk_live_`), npm (`npm_`), PyPI (`pypi-`), Hugging Face (`hf_`)
+
+Add custom patterns (internal domains, custom token prefixes, account IDs) in a text file and
+point `--redact-file` or `DIDEROT_REDACT_FILE` at it (one Python regex per line; `#` comments and
+blank lines ignored):
+
+```text
+# ~/.config/diderot/redact.txt
+\bMYORG_[A-Za-z0-9]{20,}\b
+\bsecret\.internal\.example\.com\b
+```
 
 ## TLS / HTTPS setup (Caddy on LAN)
 
