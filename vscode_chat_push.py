@@ -12,7 +12,9 @@ Copilot CLI sessions (~/.copilot/session-state), including VS Code's
 "agent host" chats stored there, are not handled here: Diderot's own
 `diderot sessions` client ships them (harness copilot-cli, v1.2.0+).
 
-Nothing is redacted. Whatever a chat contains, secrets included, is sent.
+Common secret patterns (API keys, Bearer tokens, private keys) are redacted by
+default before upload (`--no-redact` disables this). Redaction is best-effort,
+not a guarantee; use `--exclude` / `DIDEROT_EXCLUDE` for sensitive projects.
 
 Standard library only. Python 3.9+.
 """
@@ -21,12 +23,15 @@ import argparse
 import glob
 import gzip
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
@@ -34,6 +39,19 @@ from datetime import datetime, timezone
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 ID_NAMESPACE = uuid.UUID("5d3c1f0e-6b1a-4f5e-9a51-2a7c7c0d1e11")
 EMPTY = (None, "", [], {})
+
+SECRET_PATTERNS = (
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+     "[REDACTED_PRIVATE_KEY]"),
+    (re.compile(r"(Authorization\s*:\s*Bearer\s+)[A-Za-z0-9._~+/=-]{20,}", re.IGNORECASE),
+     r"\1[REDACTED]"),
+    (re.compile(r"\bsk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b"), "[REDACTED]"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b"), "[REDACTED]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{30,}\b"), "[REDACTED]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b"), "[REDACTED]"),
+    (re.compile(r"\bxapp-[A-Za-z0-9-]{20,}\b"), "[REDACTED]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
+)
 
 
 # ---------------------------------------------------------------- discovery
@@ -261,13 +279,58 @@ def to_atif(session, path):
     }
 
 
+def redact_text(text):
+    for pattern, repl in SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def redact_value(val):
+    if isinstance(val, str):
+        return redact_text(val)
+    if isinstance(val, list):
+        return [redact_value(v) for v in val]
+    if isinstance(val, dict):
+        return {k: redact_value(v) for k, v in val.items()}
+    return val
+
+
+def validate_server_url(server, allow_insecure_http=False):
+    parsed = urllib.parse.urlparse(server)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"invalid --server URL: {server!r}")
+    if parsed.scheme == "http" and not allow_insecure_http:
+        host = parsed.hostname.lower()
+        is_loopback = host == "localhost"
+        if not is_loopback:
+            try:
+                is_loopback = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                is_loopback = False
+        if not is_loopback:
+            raise ValueError(
+                f"refusing plain HTTP to non-loopback host {parsed.hostname!r}: "
+                "use https:// (with --ca-cert / DIDEROT_CA_CERT for a local CA like Caddy), "
+                "or pass --allow-insecure-http / DIDEROT_ALLOW_INSECURE_HTTP=1 to override"
+            )
+
+
+def build_ssl_context(ca_cert):
+    if not ca_cert:
+        return None
+    ca_path = os.path.expanduser(ca_cert)
+    if not os.path.isfile(ca_path):
+        raise ValueError(f"CA certificate file not found: {ca_path}")
+    return ssl.create_default_context(cafile=ca_path)
+
+
 # ---------------------------------------------------------------- pushing
 
 class PushError(Exception):
     pass
 
 
-def put(server, token, sid, body, precondition):
+def put(server, token, sid, body, precondition, ssl_context=None):
     """One PUT. Returns (status, revision, etag, error body)."""
     req = urllib.request.Request(
         f"{server.rstrip('/')}/v1/ingest/agent-sessions/{sid}",
@@ -277,18 +340,18 @@ def put(server, token, sid, body, precondition):
                  "Content-Type": "application/json",
                  "Content-Encoding": "gzip", **precondition})
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with urllib.request.urlopen(req, timeout=120, context=ssl_context) as resp:
             revision = json.loads(resp.read() or b"{}").get("revision")
             return resp.status, revision, None, b""
     except urllib.error.HTTPError as err:
         return err.code, None, (err.headers.get("ETag") or "").strip('"'), err.read()[:300]
 
 
-def push(server, token, sid, body, known_revision):
+def push(server, token, sid, body, known_revision, ssl_context=None):
     precondition = ({"If-Match": f'"{known_revision}"'} if known_revision
                     else {"If-None-Match": "*"})
     for _ in range(5):
-        status, revision, etag, detail = put(server, token, sid, body, precondition)
+        status, revision, etag, detail = put(server, token, sid, body, precondition, ssl_context)
         if status in (200, 201):
             return revision
         if status == 412 and etag:
@@ -309,12 +372,13 @@ def state_path():
     return os.path.join(base, "diderot-vscode", "state.json")
 
 
-def run_once(args, state):
+def run_once(args, state, ssl_context=None):
     files = session_files(args.path or default_roots())
     sent = unreadable = failed = 0
     now = time.time()
     for path in files:
-        if any(ex in path or ex in (workspace_folder(path) or "") for ex in args.exclude):
+        ws = workspace_folder(path) or ""
+        if any(ex in path or ex in ws for ex in args.exclude):
             continue
         try:
             st = os.stat(path)
@@ -335,6 +399,8 @@ def run_once(args, state):
         if atif is None:
             state[path] = seen
             continue
+        if not args.no_redact:
+            atif["steps"] = redact_value(atif["steps"])
         body = json.dumps(atif, ensure_ascii=False).encode("utf-8")
         digest = hashlib.sha256(body).hexdigest()
         sid = atif["session_id"]
@@ -348,7 +414,7 @@ def run_once(args, state):
             sent += 1
             continue
         try:
-            revision = push(args.server, args.token, sid, body, entry.get("revision"))
+            revision = push(args.server, args.token, sid, body, entry.get("revision"), ssl_context)
         except (PushError, OSError) as err:
             print(f"fail {sid} ({path}): {err}", file=sys.stderr)
             failed += 1
@@ -367,14 +433,26 @@ def save_state(path, state):
     os.replace(tmp, path)
 
 
+def env_flag(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
+
+
 def main():
     p = argparse.ArgumentParser(description="Push VS Code Copilot Chat sessions to Diderot as ATIF.")
     p.add_argument("--server", default=os.environ.get("DIDEROT_URL"),
-                   help="Diderot base URL (env DIDEROT_URL), e.g. http://192.168.0.248:9091")
+                   help="Diderot base URL (env DIDEROT_URL), e.g. https://diderot.home.arpa")
+    p.add_argument("--ca-cert", default=os.environ.get("DIDEROT_CA_CERT"),
+                   help="PEM CA certificate for HTTPS verification (env DIDEROT_CA_CERT)")
+    p.add_argument("--allow-insecure-http", action="store_true",
+                   default=env_flag("DIDEROT_ALLOW_INSECURE_HTTP"),
+                   help="allow plain http:// to non-loopback hosts (env DIDEROT_ALLOW_INSECURE_HTTP=1)")
     p.add_argument("--path", action="append",
                    help="VS Code User dir to scan (repeatable). Default: auto-detect")
     p.add_argument("--exclude", action="append", default=[],
-                   help="skip sessions whose file path or workspace contains this text (repeatable)")
+                   help="skip sessions whose file path or workspace contains this text (repeatable; also env DIDEROT_EXCLUDE, comma-separated)")
+    p.add_argument("--no-redact", action="store_true",
+                   default=os.environ.get("DIDEROT_REDACT", "").strip().lower() in ("0", "false", "no"),
+                   help="disable best-effort secret redaction before upload (env DIDEROT_REDACT=0)")
     p.add_argument("--idle", type=int, default=300,
                    help="seconds a file must be unchanged before it is sent (default 300)")
     p.add_argument("--all", action="store_true", help="send sessions still in progress too")
@@ -382,9 +460,18 @@ def main():
     p.add_argument("--dry-run", metavar="DIR", help="write ATIF files to DIR instead of pushing")
     p.add_argument("--state", default=state_path(), help="state file (default %(default)s)")
     args = p.parse_args()
+    env_excludes = [x.strip() for x in os.environ.get("DIDEROT_EXCLUDE", "").split(",") if x.strip()]
+    args.exclude = list(dict.fromkeys(args.exclude + env_excludes))
     args.token = os.environ.get("DIDEROT_TOKEN")
-    if not args.dry_run and not (args.server and args.token):
-        p.error("set --server (or DIDEROT_URL) and the DIDEROT_TOKEN environment variable")
+    ssl_context = None
+    if not args.dry_run:
+        if not (args.server and args.token):
+            p.error("set --server (or DIDEROT_URL) and the DIDEROT_TOKEN environment variable")
+        try:
+            validate_server_url(args.server, args.allow_insecure_http)
+            ssl_context = build_ssl_context(args.ca_cert)
+        except ValueError as err:
+            p.error(str(err))
 
     state = {}
     if not args.dry_run and os.path.exists(args.state):
@@ -392,7 +479,7 @@ def main():
             state = json.load(fh)
 
     while True:
-        total, sent, unreadable, failed = run_once(args, state)
+        total, sent, unreadable, failed = run_once(args, state, ssl_context)
         if not args.dry_run:
             save_state(args.state, state)
         print(f"{total} files, {sent} sent, {unreadable} unreadable, {failed} failed",

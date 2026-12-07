@@ -18,8 +18,11 @@ trajectory, and uploads it with Diderot's
 Copilot CLI sessions (`~/.copilot/session-state`) are not handled here. Diderot's own client
 ships them: `diderot sessions` (harness `copilot-cli`, Diderot v1.2.0+).
 
-> **Warning:** nothing is redacted. Every prompt, file the agent read, and tool output is sent,
-> including any secrets that appeared in a chat. Use `--exclude` for sensitive projects.
+> **Warning:** common secret patterns (API keys, Bearer tokens, private keys) are redacted by
+> default before upload (`--no-redact` disables this), but redaction is best-effort, not a
+> guarantee. Use `--exclude` or `DIDEROT_EXCLUDE` for sensitive projects. Plain `http://` to
+> non-loopback hosts is refused by default to avoid leaking your token on other networks; use
+> HTTPS (e.g. Caddy with `DIDEROT_CA_CERT`).
 
 ## Files
 
@@ -173,9 +176,12 @@ python3 ~/diderot-tools/vscode_chat_push.py --exclude private-repo         # ski
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--server URL` | `$DIDEROT_URL` | Diderot base URL |
+| `--server URL` | `$DIDEROT_URL` | Diderot base URL (HTTPS required for non-loopback) |
+| `--ca-cert FILE` | `$DIDEROT_CA_CERT` | PEM CA certificate for HTTPS (e.g. Caddy's `root.crt`) |
+| `--allow-insecure-http` | `$DIDEROT_ALLOW_INSECURE_HTTP=1` | Allow plain `http://` to non-loopback hosts |
 | `--path DIR` | auto-detect | VS Code `User` folder to scan; repeatable |
-| `--exclude TEXT` | none | Skip chats whose file path or workspace contains `TEXT`; repeatable |
+| `--exclude TEXT` | `$DIDEROT_EXCLUDE` | Skip chats whose file path or workspace contains `TEXT`; repeatable (env: comma-separated) |
+| `--no-redact` | `$DIDEROT_REDACT=0` | Disable default best-effort secret redaction before upload |
 | `--idle SECONDS` | `300` | Only send files unchanged for this long |
 | `--all` | off | Also send chats still being written |
 | `--watch SECONDS` | off | Run forever, scanning every `SECONDS` |
@@ -184,6 +190,19 @@ python3 ~/diderot-tools/vscode_chat_push.py --exclude private-repo         # ski
 
 The token is read only from `DIDEROT_TOKEN`, never from a flag. Without `--watch`, the exit code is
 `1` if any push failed.
+
+## HTTPS with a local Caddy CA (no admin rights needed on client)
+
+If your server uses Caddy with `local_certs`, copy Caddy's `root.crt` to
+`~/.config/diderot/home-root.crt` and set in `~/.config/diderot/vscode-push.env`:
+
+```sh
+DIDEROT_URL=https://diderot.home.arpa
+DIDEROT_CA_CERT=/home/you/.config/diderot/home-root.crt
+```
+
+This verifies the server's TLS certificate against Caddy's CA directly, without installing a
+custom root certificate into the OS trust store.
 
 ## How a chat maps to ATIF
 
