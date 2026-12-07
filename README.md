@@ -15,8 +15,9 @@ trajectory, and uploads it with Diderot's
 - Handles both session formats: `chatSessions/*.json` and the `*.jsonl` change log.
 - Sends a chat again only when it changed, and waits until it has been idle for 5 minutes.
 
-Copilot CLI sessions (`~/.copilot/session-state`) are not handled here. Diderot's own client
-ships them: `diderot sessions` (harness `copilot-cli`, Diderot v1.2.0+).
+Copilot CLI and VS Code Agents window sessions (`~/.copilot/session-state`) are not handled here.
+Diderot's own client ships them: `diderot sessions` (harness `copilot-cli`, Diderot v1.2.0+). Run
+both if you use both standard VS Code Chat and the Agents window.
 
 > **Warning:** common secret patterns (API keys, Bearer tokens, private keys) are redacted by
 > default before upload (`--no-redact` disables this), but redaction is best-effort, not a
@@ -293,6 +294,8 @@ Copy `home-root.crt` from the server:
 ```sh
 mkdir -p ~/.config/diderot
 scp <user>@<server-lan-ip>:~/caddy/home-root.crt ~/.config/diderot/home-root.crt
+# If the server has no sftp-server (e.g. DietPi/Dropbear):
+# ssh <user>@<server-lan-ip> 'cat ~/caddy/home-root.crt' > ~/.config/diderot/home-root.crt
 curl --cacert ~/.config/diderot/home-root.crt -s -o /dev/null -w '%{http_code}\n' https://diderot.home.arpa/readyz
 ```
 
@@ -302,7 +305,8 @@ curl --cacert ~/.config/diderot/home-root.crt -s -o /dev/null -w '%{http_code}\n
 - **Copilot CLI MCP via `mcp-remote` (no admin rights needed):** pass
   `NODE_EXTRA_CA_CERTS=~/.config/diderot/home-root.crt` in the `mcp-config.json` command and use
   `https://diderot.home.arpa/mcp` (without `--allow-http`).
-- **Browser / OS trust (optional, for `/admin` without a warning):**
+- **Browser / OS trust (optional, for `/admin` without a warning, and for the `diderot` CLI to
+  trust Caddy's local CA):**
   - Firefox / Zen: Settings → Privacy & Security → Certificates → View Certificates → Authorities →
     Import `home-root.crt` (no admin rights needed).
   - Windows (admin): `certutil -addstore -f Root home-root.crt`
