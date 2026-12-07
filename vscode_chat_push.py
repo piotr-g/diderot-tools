@@ -39,6 +39,10 @@ from datetime import datetime, timezone
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 ID_NAMESPACE = uuid.UUID("5d3c1f0e-6b1a-4f5e-9a51-2a7c7c0d1e11")
 EMPTY = (None, "", [], {})
+MAX_DOCUMENT_BYTES = 64 * 1024 * 1024
+PERMANENT_REJECT_CODES = frozenset({400, 409, 413, 422})
+ABORT_PASS_CODES = frozenset({401, 403, 507})
+MAX_WATCH_BACKOFF = 1800
 
 SECRET_PATTERNS = (
     # PEM private keys
@@ -129,6 +133,8 @@ def load_session(path):
             return json.load(fh)
         doc = None
         for line in fh:
+            if not line.endswith("\n"):
+                break  # ignore incomplete trailing line from an in-progress write
             if not line.strip():
                 continue
             op = json.loads(line)
@@ -142,6 +148,8 @@ def load_session(path):
             for key in keys[:-1]:
                 parent = parent[key]
             if kind == 1:
+                if not keys:
+                    continue
                 if "v" in op:
                     parent[keys[-1]] = op["v"]
                 elif isinstance(parent, dict):
@@ -368,11 +376,23 @@ def build_ssl_context(ca_cert):
 # ---------------------------------------------------------------- pushing
 
 class PushError(Exception):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
-def put(server, token, sid, body, precondition, ssl_context=None):
-    """One PUT. Returns (status, revision, etag, error body)."""
+def parse_retry_after(value, default=5):
+    if not value:
+        return default
+    try:
+        secs = int(float(value.strip()))
+    except ValueError:
+        return default
+    return max(1, min(secs, 300))
+
+
+def put(server, token, sid, body, precondition, ssl_context=None, timeout=30):
+    """One PUT. Returns (status, revision, etag, retry_after, error body)."""
     req = urllib.request.Request(
         f"{server.rstrip('/')}/v1/ingest/agent-sessions/{sid}",
         data=gzip.compress(body), method="PUT",
@@ -381,18 +401,20 @@ def put(server, token, sid, body, precondition, ssl_context=None):
                  "Content-Type": "application/json",
                  "Content-Encoding": "gzip", **precondition})
     try:
-        with urllib.request.urlopen(req, timeout=120, context=ssl_context) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl_context) as resp:
             revision = json.loads(resp.read() or b"{}").get("revision")
-            return resp.status, revision, None, b""
+            return resp.status, revision, None, None, b""
     except urllib.error.HTTPError as err:
-        return err.code, None, (err.headers.get("ETag") or "").strip('"'), err.read()[:300]
+        return (err.code, None, (err.headers.get("ETag") or "").strip('"'),
+                parse_retry_after(err.headers.get("Retry-After")), err.read()[:300])
 
 
-def push(server, token, sid, body, known_revision, ssl_context=None):
+def push(server, token, sid, body, known_revision, ssl_context=None, timeout=30):
     precondition = ({"If-Match": f'"{known_revision}"'} if known_revision
                     else {"If-None-Match": "*"})
     for _ in range(5):
-        status, revision, etag, detail = put(server, token, sid, body, precondition, ssl_context)
+        status, revision, etag, retry_after, detail = put(
+            server, token, sid, body, precondition, ssl_context, timeout)
         if status in (200, 201):
             return revision
         if status == 412 and etag:
@@ -400,9 +422,9 @@ def push(server, token, sid, body, known_revision, ssl_context=None):
             precondition = {"If-Match": f'"{etag}"'}
             continue
         if status in (429, 503):
-            time.sleep(5)
+            time.sleep(retry_after or 5)
             continue
-        raise PushError(f"HTTP {status}: {detail.decode('utf-8', 'replace')}")
+        raise PushError(f"HTTP {status}: {detail.decode('utf-8', 'replace')}", status=status)
     raise PushError("gave up after retries")
 
 
@@ -413,9 +435,22 @@ def state_path():
     return os.path.join(base, "diderot-vscode", "state.json")
 
 
+def load_state(path):
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError) as err:
+        print(f"warn: ignoring unreadable state file {path}: {err}", file=sys.stderr)
+        return {}
+
+
 def run_once(args, state, ssl_context=None, redact_patterns=SECRET_PATTERNS):
     files = session_files(args.path or default_roots())
     sent = unreadable = failed = 0
+    aborted = False
     now = time.time()
     for path in files:
         ws = workspace_folder(path) or ""
@@ -448,6 +483,14 @@ def run_once(args, state, ssl_context=None, redact_patterns=SECRET_PATTERNS):
         if entry.get("sha256") == digest:
             state[path] = entry | seen
             continue
+        if len(body) > MAX_DOCUMENT_BYTES:
+            print(f"skip {sid} ({path}): {len(body)} bytes exceeds {MAX_DOCUMENT_BYTES}-byte limit",
+                  file=sys.stderr)
+            state[path] = seen
+            if not args.dry_run:
+                save_state(args.state, state)
+            unreadable += 1
+            continue
         if args.dry_run:
             os.makedirs(args.dry_run, exist_ok=True)
             with open(os.path.join(args.dry_run, f"{sid}.json"), "wb") as fh:
@@ -456,14 +499,30 @@ def run_once(args, state, ssl_context=None, redact_patterns=SECRET_PATTERNS):
             continue
         try:
             revision = push(args.server, args.token, sid, body, entry.get("revision"), ssl_context)
-        except (PushError, OSError) as err:
+        except PushError as err:
+            if err.status in PERMANENT_REJECT_CODES:
+                print(f"skip {sid} ({path}): {err}", file=sys.stderr)
+                state[path] = seen
+                save_state(args.state, state)
+                unreadable += 1
+                continue
             print(f"fail {sid} ({path}): {err}", file=sys.stderr)
             failed += 1
+            if err.status in ABORT_PASS_CODES:
+                print("aborting pass after auth/quota error", file=sys.stderr)
+                aborted = True
+                break
             continue
+        except OSError as err:
+            print(f"fail {sid} ({path}): {err}; aborting pass", file=sys.stderr)
+            failed += 1
+            aborted = True
+            break
         state[path] = seen | {"sha256": digest, "revision": revision, "session_id": sid}
+        save_state(args.state, state)
         sent += 1
         print(f"sent {sid} {len(atif['steps'])} steps  {atif['extra'].get('title', '')}", flush=True)
-    return len(files), sent, unreadable, failed
+    return len(files), sent, unreadable, failed, aborted
 
 
 def save_state(path, state):
@@ -502,6 +561,8 @@ def main():
     p.add_argument("--watch", type=int, metavar="SECONDS", help="keep running, scanning every SECONDS")
     p.add_argument("--dry-run", metavar="DIR", help="write ATIF files to DIR instead of pushing")
     p.add_argument("--state", default=state_path(), help="state file (default %(default)s)")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="log summary line on every --watch pass, even when nothing changed")
     args = p.parse_args()
     env_excludes = [x.strip() for x in os.environ.get("DIDEROT_EXCLUDE", "").split(",") if x.strip()]
     args.exclude = list(dict.fromkeys(args.exclude + env_excludes))
@@ -520,20 +581,24 @@ def main():
         except ValueError as err:
             p.error(str(err))
 
-    state = {}
-    if not args.dry_run and os.path.exists(args.state):
-        with open(args.state, encoding="utf-8") as fh:
-            state = json.load(fh)
+    state = {} if args.dry_run else load_state(args.state)
+    sleep_secs = args.watch
 
     while True:
-        total, sent, unreadable, failed = run_once(args, state, ssl_context, redact_patterns)
+        total, sent, unreadable, failed, aborted = run_once(args, state, ssl_context, redact_patterns)
         if not args.dry_run:
             save_state(args.state, state)
-        print(f"{total} files, {sent} sent, {unreadable} unreadable, {failed} failed",
-              file=sys.stderr, flush=True)
+        if not args.watch or args.verbose or sent or unreadable or failed:
+            print(f"{total} files, {sent} sent, {unreadable} unreadable, {failed} failed",
+                  file=sys.stderr, flush=True)
         if not args.watch:
             return 1 if failed else 0
-        time.sleep(args.watch)
+        if aborted:
+            time.sleep(sleep_secs)
+            sleep_secs = min(sleep_secs * 2, MAX_WATCH_BACKOFF)
+        else:
+            sleep_secs = args.watch
+            time.sleep(sleep_secs)
 
 
 if __name__ == "__main__":

@@ -188,6 +188,7 @@ python3 ~/diderot-tools/vscode_chat_push.py --exclude private-repo         # ski
 | `--watch SECONDS` | off | Run forever, scanning every `SECONDS` |
 | `--dry-run DIR` | off | Write ATIF files to `DIR` instead of pushing |
 | `--state FILE` | `~/.local/state/diderot-vscode/state.json` | Record of what was sent |
+| `-v`, `--verbose` | off | Print summary line on every `--watch` pass even when nothing changed |
 
 The token is read only from `DIDEROT_TOKEN`, never from a flag. Without `--watch`, the exit code is
 `1` if any push failed.
@@ -321,8 +322,12 @@ curl --cacert ~/.config/diderot/home-root.crt -s -o /dev/null -w '%{http_code}\n
 - A changed chat is sent whole again with `If-Match: "<revision>"`.
 - If the server holds a revision the state file doesn't know (state lost), the `412` response's
   `ETag` is used and the push is retried.
-- `429` and `503` are retried after 5 seconds; other errors are logged as `fail ...` and retried on
-  the next pass.
+- `429` and `503` respect the `Retry-After` header (default 5s).
+- Network errors and `401`/`403`/`507` abort the current pass immediately; `--watch` backs off
+  exponentially up to 30 minutes until the server responds again.
+- Permanent per-file rejections (`400`, `409`, `413`, `422`, or >64 MiB) are recorded in state and
+  skipped until the file changes.
+- State is saved incrementally after each push, and a corrupted `state.json` warns and resets.
 - Bodies are gzip-compressed. The server's default limit is 64 MiB per chat after decompression.
 
 ## Troubleshooting
@@ -334,7 +339,7 @@ curl --cacert ~/.config/diderot/home-root.crt -s -o /dev/null -w '%{http_code}\n
 | `fail ... HTTP 403` | Token identity is not in `DIDEROT_SELF_SERVICE_GROUPS` |
 | Pushes succeed but nothing is searchable | No embeddings or session-summary model on the Models page |
 | `0 files` | No VS Code `User` folder found; pass `--path` |
-| Push hangs for about 2 minutes | Server unreachable; the request times out after 120 seconds |
+| Pass aborts after ~30 seconds | Server unreachable; `--watch` retries with exponential backoff |
 
 To push everything again, delete `~/.local/state/diderot-vscode/state.json`. The server
 recognises unchanged chats, so nothing is duplicated.
