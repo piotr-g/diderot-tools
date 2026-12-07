@@ -191,18 +191,96 @@ python3 ~/diderot-tools/vscode_chat_push.py --exclude private-repo         # ski
 The token is read only from `DIDEROT_TOKEN`, never from a flag. Without `--watch`, the exit code is
 `1` if any push failed.
 
-## HTTPS with a local Caddy CA (no admin rights needed on client)
+## TLS / HTTPS setup (Caddy on LAN)
 
-If your server uses Caddy with `local_certs`, copy Caddy's `root.crt` to
-`~/.config/diderot/home-root.crt` and set in `~/.config/diderot/vscode-push.env`:
+`vscode_chat_push.py` requires HTTPS for any non-loopback host, and Diderot requires HTTPS for
+browser sign-in outside `localhost`. On a home LAN (without Tailscale on the client), run
+[Caddy](https://caddyserver.com/) with its built-in local CA (`local_certs`) in front of Diderot.
+
+### 1. Server: run Caddy
+
+Replace `<server-lan-ip>` with the server's static LAN IP. `default_bind` binds Caddy only to the
+LAN interface so it can coexist with Tailscale Serve on port 443.
 
 ```sh
-DIDEROT_URL=https://diderot.home.arpa
-DIDEROT_CA_CERT=/home/you/.config/diderot/home-root.crt
+mkdir -p ~/caddy && cd ~/caddy
+cat > Caddyfile <<'EOF'
+{
+	local_certs
+	default_bind <server-lan-ip>
+}
+
+diderot.home.arpa {
+	reverse_proxy 127.0.0.1:9091
+}
+EOF
+
+cat > compose.yaml <<'EOF'
+services:
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+volumes:
+  caddy-data:
+EOF
+
+docker compose up -d
+docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt ./home-root.crt
 ```
 
-This verifies the server's TLS certificate against Caddy's CA directly, without installing a
-custom root certificate into the OS trust store.
+Keep Diderot bound to `127.0.0.1:9091` (quickstart default) and set `DIDEROT_PUBLIC_URL` in
+Diderot's compose override:
+
+```yaml
+services:
+  diderot:
+    environment:
+      DIDEROT_PUBLIC_URL: https://diderot.home.arpa
+      DIDEROT_SESSION_INGEST_SOURCE: push
+      DIDEROT_SESSION_PUSH_REVISION_KEY: ${DIDEROT_SESSION_PUSH_REVISION_KEY}
+```
+
+Then recreate Diderot (`docker compose up -d --force-recreate`). Keep `caddy-data` and the CA
+private key private; do not forward ports 80 or 443 on your router.
+
+### 2. Name resolution
+
+Point `diderot.home.arpa` to `<server-lan-ip>` in your router/Pi-hole local DNS (recommended), or
+add it to each client's hosts file:
+
+- Windows: `C:\Windows\System32\drivers\etc\hosts` (WSL inherits it)
+- Linux / macOS: `/etc/hosts`
+
+```text
+<server-lan-ip> diderot.home.arpa
+```
+
+### 3. Client: trust Caddy's root CA
+
+Copy `home-root.crt` from the server:
+
+```sh
+mkdir -p ~/.config/diderot
+scp <user>@<server-lan-ip>:~/caddy/home-root.crt ~/.config/diderot/home-root.crt
+curl --cacert ~/.config/diderot/home-root.crt -s -o /dev/null -w '%{http_code}\n' https://diderot.home.arpa/readyz
+```
+
+- **Uploader (no admin rights needed):** set `DIDEROT_URL=https://diderot.home.arpa` and
+  `DIDEROT_CA_CERT=/path/to/home-root.crt` in `~/.config/diderot/vscode-push.env`, then restart
+  the service.
+- **Copilot CLI MCP via `mcp-remote` (no admin rights needed):** pass
+  `NODE_EXTRA_CA_CERTS=~/.config/diderot/home-root.crt` in the `mcp-config.json` command and use
+  `https://diderot.home.arpa/mcp` (without `--allow-http`).
+- **Browser / OS trust (optional, for `/admin` without a warning):**
+  - Firefox / Zen: Settings → Privacy & Security → Certificates → View Certificates → Authorities →
+    Import `home-root.crt` (no admin rights needed).
+  - Windows (admin): `certutil -addstore -f Root home-root.crt`
+  - Linux / WSL (sudo): `sudo cp home-root.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates`
+  - macOS (admin): `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain home-root.crt`
 
 ## How a chat maps to ATIF
 
