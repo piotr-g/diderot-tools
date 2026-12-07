@@ -29,9 +29,11 @@ ships them: `diderot sessions` (harness `copilot-cli`, Diderot v1.2.0+).
 | File | Purpose |
 |---|---|
 | `vscode_chat_push.py` | The uploader |
+| `test_vscode_chat_push.py` | Unit tests (`python3 -m unittest`) |
 | `vscode-push.env.example` | Settings template (URL and token). Copy it to `~/.config/diderot/vscode-push.env` |
 | `diderot-vscode-push.service` | systemd user unit (Linux, WSL) |
 | `dev.diderot.vscode-push.plist` | launchd agent template (macOS) |
+| `LICENSE` | MIT license |
 
 `vscode-push.env` is in `.gitignore`. Never commit a real token.
 

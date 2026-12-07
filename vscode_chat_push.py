@@ -94,6 +94,9 @@ SECRET_PATTERNS = (
 
 # ---------------------------------------------------------------- discovery
 
+WSL_SKIP_USERS = frozenset({"Public", "Default", "Default User", "All Users"})
+
+
 def default_roots():
     """VS Code user-data dirs that may hold chat sessions on this machine."""
     home = os.path.expanduser("~")
@@ -105,7 +108,10 @@ def default_roots():
         if os.environ.get("APPDATA"):
             roots.append(os.path.join(os.environ["APPDATA"], f, "User"))
         # WSL: the Windows side's VS Code, where the chat UI keeps its sessions.
-        roots.extend(glob.glob(os.path.join("/mnt/c/Users/*/AppData/Roaming", f, "User")))
+        for candidate in glob.glob(os.path.join("/mnt/c/Users/*/AppData/Roaming", f, "User")):
+            win_user = candidate.split("/")[4]
+            if win_user not in WSL_SKIP_USERS:
+                roots.append(candidate)
     return [r for r in dict.fromkeys(roots) if os.path.isdir(r)]
 
 
@@ -257,7 +263,7 @@ def unique(value, used):
     return value
 
 
-def to_atif(session, path):
+def to_atif(session, path, ws=None):
     steps, used_ids, used_calls = [], set(), set()
     agent_version, model = "unknown", None
 
@@ -309,7 +315,8 @@ def to_atif(session, path):
         if not first:
             return None
         steps[0]["timestamp"] = first
-    extra = {"title": session.get("customTitle"), "workspace": workspace_folder(path),
+    extra = {"title": session.get("customTitle"),
+             "workspace": workspace_folder(path) if ws is None else ws,
              "source_file": path}
     return {
         "schema_version": "ATIF-v1.8",
@@ -479,7 +486,7 @@ def run_once(args, state, ssl_context=None, redact_patterns=SECRET_PATTERNS):
             continue  # still being written; wait for a pause
         seen = {"mtime": st.st_mtime, "size": st.st_size}
         try:
-            atif = to_atif(load_session(path) or {}, path)
+            atif = to_atif(load_session(path) or {}, path, ws=ws)
         except Exception as err:  # noqa: BLE001 - one bad file must not stop the rest
             print(f"skip {path}: {err}", file=sys.stderr)
             unreadable += 1
