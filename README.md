@@ -199,9 +199,10 @@ Redaction runs on `atif["steps"]` before upload (original VS Code files are neve
 Built-in patterns scrub:
 
 - PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----`)
-- `Authorization: Bearer|Basic|Token ...` and `x-api-key` / `api-key` / `x-auth-token` headers
-- Credentials embedded in URLs (`postgres://`, `mysql://`, `mongodb://`, `redis://`, `amqp://`, `http(s)://`)
-- Azure connection string secrets (`AccountKey=...`, `SharedAccessKey=...`)
+- `Authorization: Bearer|Basic|Token ...` and `x-api-key` / `api-key` / `x-auth-token` / `Ocp-Apim-Subscription-Key` headers
+- Credentials embedded in URLs (`postgres://`, `mysql://`, `mssql://`, `sqlserver://`, `mongodb://`, `redis://`, `amqp://`, `http(s)://`)
+- MS SQL Server connection strings (`Server=...;Password=...;` / `Data Source=...;Pwd=...;`)
+- Azure secrets: Storage / Service Bus / Event Hubs / Cosmos / SignalR (`AccountKey=`, `SharedAccessKey=`, `AccessKey=`), App Configuration (`Endpoint=...;Secret=...`), Azure Cache for Redis (`*.redis.cache.windows.net:...,password=...`), SAS signatures (`?sig=` / `&sig=`), and Entra ID client secrets (`*8Q~*`)
 - JWTs (`eyJ...`)
 - Provider tokens: OpenAI/Anthropic (`sk-...`), GitHub (`ghp_`/`gho_`/`github_pat_`), Slack (`xox*`/`xapp-`), AWS (`AKIA...`), Grafana (`glsa_`/`glc_`), Terraform Cloud (`*.atlasv1.*`), Atlassian (`ATATT3xFfGF0...`), GCP (`AIza...`), Stripe (`sk_live_`/`rk_live_`), npm (`npm_`), PyPI (`pypi-`), Hugging Face (`hf_`)
 

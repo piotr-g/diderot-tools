@@ -51,14 +51,26 @@ SECRET_PATTERNS = (
     # HTTP Authorization / API key headers
     (re.compile(r"(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)[A-Za-z0-9._~+/=-]{20,}", re.IGNORECASE),
      r"\1[REDACTED]"),
-    (re.compile(r"((?:x-api-key|api-key|x-auth-token)\s*:\s*)[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE),
+    (re.compile(r"((?:x-api-key|api-key|x-auth-token|ocp-apim-subscription-key)\s*:\s*)[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE),
      r"\1[REDACTED]"),
-    # URLs with embedded credentials (postgres, redis, http, etc.)
-    (re.compile(r"((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?|https?)://[^/\s:@]+:)[^@\s/]+(@)", re.IGNORECASE),
+    # URLs with embedded credentials (postgres, mssql, redis, http, etc.)
+    (re.compile(r"((?:postgres(?:ql)?|mysql|mssql|sqlserver|mongodb(?:\+srv)?|rediss?|amqps?|https?)://[^/\s:@]+:)[^@\s/]+(@)", re.IGNORECASE),
      r"\1[REDACTED]\2"),
-    # Azure / DB connection string secrets
-    (re.compile(r"((?:AccountKey|SharedAccessKey)\s*=\s*)[^;\s\"']{16,}", re.IGNORECASE),
+    # MS SQL Server connection strings (ADO.NET / ODBC)
+    (re.compile(r"((?:Server|Data Source)\s*=[^\r\n;]+;[^\r\n]*?\b(?:Password|Pwd)\s*=\s*)[^;\r\n\"']+", re.IGNORECASE),
      r"\1[REDACTED]"),
+    (re.compile(r"(\b(?:Password|Pwd)\s*=\s*)[^;\r\n\"']+(?=;[^\r\n]*\b(?:Server|Data Source|Initial Catalog|Database)\s*=)", re.IGNORECASE),
+     r"\1[REDACTED]"),
+    # Azure secrets (Storage, Service Bus, Event Hubs, Cosmos, App Config, Redis, SAS, Entra ID)
+    (re.compile(r"((?:AccountKey|SharedAccessKey|AccessKey)\s*=\s*)[^;\s\"']{16,}", re.IGNORECASE),
+     r"\1[REDACTED]"),
+    (re.compile(r"(Endpoint\s*=\s*https?://[^\s;]+;[^\r\n]*?\bSecret\s*=\s*)[^;\s\"']{16,}", re.IGNORECASE),
+     r"\1[REDACTED]"),
+    (re.compile(r"(\.redis\.cache\.windows\.net:\d+,\s*password=)[^,\s\"']+", re.IGNORECASE),
+     r"\1[REDACTED]"),
+    (re.compile(r"([?&]sig=)[A-Za-z0-9%+/=]{20,}"),
+     r"\1[REDACTED]"),
+    (re.compile(r"\b[A-Za-z0-9_~.-]{3}8Q~[A-Za-z0-9_~.-]{31,}\b"), "[REDACTED]"),
     # JWTs
     (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED_JWT]"),
     # Provider tokens
